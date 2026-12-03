@@ -2,6 +2,31 @@
 
 All notable changes to Resonance will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- Casting to DLNA/UPnP renderers and Google Cast devices (Chromecast, Google Home, Cast groups) on the LAN, with a cast sheet in the player, device discovery, and playback driven through the phone player.
+- Speaker volume follows the phone's media volume keys while casting, over UPnP RenderingControl or the Cast receiver's volume.
+
+### Fixed
+
+- A renderer is served the track by the phone over a one-time URL instead of being given the Subsonic account token: a device on the LAN could otherwise call any API as the user. URLs are bound to one song or cover, expire, and die with the session.
+- A Cast receiver's certificate is pinned per device on first use, so a changed certificate is refused instead of every LAN peer being accepted; the TLS handshake is bounded so a silent peer cannot hold a cast attempt open.
+- Cast commands are correlated with the request id the device answers, so an acknowledgement means the device received that command.
+- A Cast status that leaves out unchanged media keeps the track already known instead of forgetting it.
+- Reconnect a device that drops off the network, quits the receiver, or comes back up empty, for both Cast and DLNA, resuming at the phone player's position and play state instead of going silent; a lost device now shows a message instead of failing quietly.
+- Hand the device the following track so it advances by itself, using the queue's real order: with shuffle on it is no longer the next sequential item.
+- Follow the device when it skips on its own, so the phone's queue, notification and Android Auto stay on the track that is actually playing.
+- End casting when playback is stopped on the device itself, and when the account changes or the queue is cleared, handing audio back to the phone instead of leaving the renderer playing the old account's track.
+- A play, pause or seek issued while the receiver is still connecting is applied once it is ready instead of being dropped, and a seek or reconnect no longer starts a receiver the phone has paused.
+- Mirror volume changes made on the device back to the phone, so its keys do not fight the speaker.
+- Repeat one keeps playing through the speaker instead of falling silent after the first play, and a reordered or trimmed queue no longer leaves the device playing a stale next track.
+- Keep casting through a slow or unreliable network: a device that stops answering, drops the connection, comes back empty or is taken over by another app is detected within seconds instead of failing quietly.
+- Deliver the final Stop before closing the Cast socket, verify transport commands actually took effect, and stop polling while the device's pushed status is still fresh.
+- Keep the cast renderer playing through buffering gaps between tracks: pause/play mirrors `playWhenReady` instead of `isPlaying`, so a transition no longer sends a spurious Pause.
+- Declare the correct DLNA mime per track in DIDL metadata (from the server's content type or the file suffix) instead of labeling every stream audio/mpeg, so strict renderers play FLAC/Opus/WAV.
+
 ## [0.8.3] - 2026-11-09
 
 ### Fixed

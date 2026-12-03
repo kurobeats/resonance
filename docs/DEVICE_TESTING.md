@@ -77,6 +77,16 @@ Car artwork uses a read-only content provider, following Android's [media artwor
 
 Stop the head-unit server, remove the temporary port forwards, and restore Android Auto development settings and the phone's original network settings when finished. When removing test data, remove only the fixture music and test artifacts created by this procedure.
 
+## Casting, 2026-11-12
+
+**Not yet verified on the candidate.** The runs below were on a Nokia 7.2 (Android 11); this build requires API 31, so they used a local, uncommitted `minSdk 30` patch. Nothing in the casting code depends on the lowered floor, but the candidate needs this checklist repeated on an API 31+ phone before release.
+
+Checked on the 7.2 against a real Google Home and a UPnP renderer. Discovery listed six Cast devices and the renderer; LOAD carried the right mime and artwork; resume position, pause/play mirroring, seek, track skip and stop all reached the device, with no spurious Pause across a track transition. Volume keys drove the receiver (0.6 at 9/15) and UPnP RenderingControl (13/20/26%). Repeat one re-queued the same track at the phone position, the queue window carried exactly one next track, and a skip on the speaker pulled the phone to the same song. A receiver quit recovered and resumed at 38.7s; a killed renderer restarted and restored at 75.7s; an unreachable renderer produced three backoff attempts and a "Lost connection" message instead of silence; and stopping on the device delivered STOP before the socket closed. A proxy advertising itself as a Cast device added 250ms of latency and dropped the connection every 12s: four drops, four reconnects, resumed at the phone's position.
+
+The renderer now fetches each track from the phone over a one-time URL, so rerun the load and seek checks and confirm the fixture's `/stats` never shows a request that names the account, and that a firewall blocking the phone's LAN address fails with the visible error instead of playing.
+
+When repeating this on the candidate, also walk the pause path: pause on the phone, seek, and let the renderer reconnect — it must stay paused.
+
 ## Certificate checks, 2026-11-09
 
 K60 accepted the temporary user CA for API requests, streamed audio, artwork, and DownloadManager transfers. The same test rejected a hostname mismatch and a certificate signed by an untrusted CA.
