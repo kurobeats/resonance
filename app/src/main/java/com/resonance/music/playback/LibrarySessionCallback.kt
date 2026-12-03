@@ -34,12 +34,9 @@ class LibrarySessionCallback @Inject constructor(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var favoriteBusy = false
 
-    /** Voice search asks for results twice in quick succession ([onSearch] then
-     *  [onGetSearchResult]); keep the last answer instead of hitting the server again. */
-    private var searchCache: Pair<String, List<MediaItem>>? = null
-
-    private fun cachedSearch(query: String, generation: Long): List<MediaItem>? =
-        searchCache?.takeIf { it.first == "$generation\u0000$query" }?.second
+    /** Hands the first voice-search answer to the second callback; it is not a cache, so
+     *  repeating a query later asks the server again. */
+    private val searchHandoff = SearchHandoff<MediaItem>()
 
     override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
         if (!access.allowed(controller)) return MediaSession.ConnectionResult.reject()
@@ -88,18 +85,19 @@ class LibrarySessionCallback @Inject constructor(
 
     override fun onSearch(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, query: String, params: LibraryParams?): ListenableFuture<LibraryResult<Void>> = future {
         val generation = auth.generation.value
-        val result = cachedSearch(query, generation) ?: withContext(Dispatchers.IO) { library.search(query) }
-            .also { searchCache = "$generation\u0000$query" to it }
+        val result = searchHandoff.take(query, generation)
+            ?: withContext(Dispatchers.IO) { library.search(query) }
+        searchHandoff.keep(query, generation, result)
         if (auth.generation.value != generation) throw CancellationException("Account changed")
         session.notifySearchResultChanged(browser, query, result.size, params)
         LibraryResult.ofVoid(params)
     }
 
     override fun onGetSearchResult(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, query: String, page: Int, pageSize: Int, params: LibraryParams?): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = future {
-        LibraryResult.ofItemList(
-            libraryPage(cachedSearch(query, auth.generation.value) ?: withContext(Dispatchers.IO) { library.search(query) }, page, pageSize),
-            params
-        )
+        val generation = auth.generation.value
+        val result = searchHandoff.take(query, generation)
+            ?: withContext(Dispatchers.IO) { library.search(query) }
+        LibraryResult.ofItemList(libraryPage(result, page, pageSize), params)
     }
 
     override fun onAddMediaItems(session: MediaSession, controller: MediaSession.ControllerInfo, mediaItems: MutableList<MediaItem>): ListenableFuture<MutableList<MediaItem>> = future {

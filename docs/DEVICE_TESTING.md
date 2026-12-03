@@ -77,6 +77,16 @@ Car artwork uses a read-only content provider, following Android's [media artwor
 
 Stop the head-unit server, remove the temporary port forwards, and restore Android Auto development settings and the phone's original network settings when finished. When removing test data, remove only the fixture music and test artifacts created by this procedure.
 
+### Browse tree check, pending
+
+The Home shelves, the Library folder and the bundled folder icons are new and have not been checked on the head unit yet. The earlier Android Auto run used an Android 11 phone and a locally lowered `minSdk`, while this build requires API 31 or later, so that run does not cover this tree. On the candidate build, with the Desktop Head Unit attached, verify:
+
+- Home draws Shuffle, Recently played, New, Often played and Random as shelves with album grids, not as a flat list, and every row has an icon.
+- The Library folder opens Artists, Albums, Genres, Playlists and Favorite songs, and each drills down.
+- The "Recently played" root returns one card for the current track.
+- No row shows the head unit's warning triangle (the null-icon case the bundled drawables exist to prevent).
+- Search still returns results, and repeating the same voice query after a library change reflects the change.
+
 ## Certificate checks, 2026-11-09
 
 K60 accepted the temporary user CA for API requests, streamed audio, artwork, and DownloadManager transfers. The same test rejected a hostname mismatch and a certificate signed by an untrusted CA.

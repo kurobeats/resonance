@@ -2,6 +2,17 @@
 
 All notable changes to Resonance will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- The car gets the app's shape instead of a flat list: Home shelves (Shuffle, Recently played, New, Often played, Random) and a Library folder with Artists, Albums, Genres, Playlists and Favorite songs, laid out with the car's own style hints, with a bundled icon on every folder row so the head unit stops drawing its warning triangle.
+
+### Fixed
+
+- Playing a single song by media ID plays that song instead of expanding it into its album queue.
+- Android Auto voice search no longer queries the server twice for one request, while a later repeat of the same query goes back to the server so a library or connectivity change is picked up.
+
 ## [0.8.3] - 2026-11-09
 
 ### Fixed
