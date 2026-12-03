@@ -23,7 +23,9 @@ internal interface RemoteTransport {
 
     suspend fun play()
     suspend fun pause()
-    suspend fun seek(positionMs: Long)
+
+    /** [playing] is the phone player's intent, so a seek never starts a paused device. */
+    suspend fun seek(positionMs: Long, playing: Boolean)
     suspend fun stop()
 
     /** PLAYING / PAUSED_PLAYBACK / STOPPED, or whatever else the device reports. */
@@ -61,7 +63,8 @@ internal class DlnaTransport(
             return false
         }
         if (positionMs > 1500) transport.seek(positionMs)
-        if (playing) transport.play()
+        // Many renderers start on SetAVTransportURI; a paused phone must keep it paused.
+        if (playing) transport.play() else transport.pause()
         answering = true
         return true
     }
@@ -74,8 +77,10 @@ internal class DlnaTransport(
         answering = transport.pause()
     }
 
-    override suspend fun seek(positionMs: Long) {
+    override suspend fun seek(positionMs: Long, playing: Boolean) {
         answering = transport.seek(positionMs)
+        // A renderer that started itself on the seek has to be put back as the phone is.
+        if (!playing) answering = transport.pause()
     }
 
     override suspend fun stop() {

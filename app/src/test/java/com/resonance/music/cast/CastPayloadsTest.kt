@@ -133,7 +133,8 @@ class CastPayloadsTest {
                  "mediaSessionId":12,"playerState":"PAUSED","currentTime":31.5,
                  "media":{"contentId":"http://s/track","duration":180.25}}]}"""
         )
-        val snapshot = CastPayloads.parseMediaStatus(payload)!!
+        val snapshot = CastPayloads.EMPTY_SNAPSHOT
+            .mergedWith(CastPayloads.parseMediaStatus(payload)!!)
         assertEquals("PAUSED", snapshot.playerState)
         assertEquals(12L, snapshot.mediaSessionId)
         assertEquals("http://s/track", snapshot.contentId)
@@ -156,6 +157,50 @@ class CastPayloadsTest {
         assertEquals(false, betweenTracks.idleReason in CastPayloads.FAILURE_REASONS)
         assertNull(CastPayloads.playerStateToTransport(
             betweenTracks.playerState, betweenTracks.idleReason))
+    }
+
+    @Test
+    fun `a status without media keeps the track the device did not repeat`() {
+        val loaded = CastPayloads.parseMediaStatus(JSONObject(
+            """{"status":[{"mediaSessionId":4,"playerState":"PLAYING","currentTime":12.0,
+                 "media":{"contentId":"http://s/track","duration":180.0}}]}"""
+        ))!!
+        val playing = CastPayloads.EMPTY_SNAPSHOT.mergedWith(loaded)
+        assertEquals("http://s/track", playing.contentId)
+
+        // A later status that only carries the new state must not wipe the track.
+        val pausedOnly = CastPayloads.parseMediaStatus(JSONObject(
+            """{"status":[{"mediaSessionId":4,"playerState":"PAUSED"}]}"""
+        ))!!
+        val paused = playing.mergedWith(pausedOnly)
+        assertEquals("http://s/track", paused.contentId)
+        assertEquals("PAUSED", paused.playerState)
+        assertEquals(12_000L, paused.currentTimeMs)
+        assertEquals(180_000L, paused.durationMs)
+    }
+
+    @Test
+    fun `a cleared media is not mistaken for an unchanged one`() {
+        val playing = CastPayloads.EMPTY_SNAPSHOT.mergedWith(CastPayloads.parseMediaStatus(JSONObject(
+            """{"status":[{"playerState":"PLAYING","media":{"contentId":"http://s/track"}}]}"""
+        ))!!)
+        assertEquals("http://s/track", playing.contentId)
+        // An empty media object means nothing is loaded, which is a change, not a repeat.
+        val cleared = playing.mergedWith(CastPayloads.parseMediaStatus(JSONObject(
+            """{"status":[{"mediaSessionId":5,"playerState":"IDLE","media":{}}]}"""
+        ))!!)
+        assertNull(cleared.contentId)
+        // A fresh status without an idle reason does not inherit a stale one.
+        assertNull(cleared.idleReason)
+    }
+
+    @Test
+    fun `seek keeps the pause the phone asked for`() {
+        val paused = CastPayloads.seek(3, 9, 1_500, playing = false)
+        assertEquals("PLAYBACK_PAUSE", paused.getString("resumeState"))
+        assertEquals(1.5, paused.getDouble("currentTime"), 0.0001)
+        assertEquals("PLAYBACK_START", CastPayloads.seek(4, 9, 0, playing = true)
+            .getString("resumeState"))
     }
 
     @Test

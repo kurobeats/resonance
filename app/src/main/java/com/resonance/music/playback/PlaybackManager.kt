@@ -66,6 +66,8 @@ class PlaybackManager @Inject constructor(
     /** Index into [queue] of the current track, cached so casting can read it off-thread. */
     private val _queueIndex = MutableStateFlow(0)
     val queue: StateFlow<List<SongItem>> = _queue.asStateFlow()
+    /** The item the player will actually play next, which in shuffle is not queue[index + 1]. */
+    private val _nextSong = MutableStateFlow<SongItem?>(null)
 
     private val _shuffleEnabled = MutableStateFlow(false)
     val shuffleEnabled: StateFlow<Boolean> = _shuffleEnabled.asStateFlow()
@@ -145,6 +147,7 @@ class PlaybackManager @Inject constructor(
             if (events.containsAny(Player.EVENT_TIMELINE_CHANGED, Player.EVENT_MEDIA_METADATA_CHANGED, Player.EVENT_MEDIA_ITEM_TRANSITION)) {
                 _queue.value = (0 until player.mediaItemCount).map { MediaItems.song(player.getMediaItemAt(it)) }
                 _queueIndex.value = player.currentMediaItemIndex
+                refreshNextSong()
                 syncNowPlaying()
                 // The queue may have been reordered or trimmed; the device holds its own copy.
                 cast.onQueueChanged()
@@ -162,7 +165,9 @@ class PlaybackManager @Inject constructor(
             newPosition: Player.PositionInfo,
             reason: Int
         ) {
-            if (reason == Player.DISCONTINUITY_REASON_SEEK) cast.onSeek(newPosition.positionMs)
+            if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                cast.onSeek(newPosition.positionMs, controller?.playWhenReady ?: true)
+            }
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -171,6 +176,9 @@ class PlaybackManager @Inject constructor(
 
         override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
             _shuffleEnabled.value = shuffleModeEnabled
+            // Shuffle changes the order, so the device's queued next track is now wrong.
+            refreshNextSong()
+            cast.onQueueChanged()
         }
 
         override fun onRepeatModeChanged(repeatMode: Int) {
@@ -205,7 +213,7 @@ class PlaybackManager @Inject constructor(
         // Media3 only allows player access on the app thread, and casting reads these
         // from IO coroutines, so hand over the cached state the listeners keep instead.
         cast.phonePosition = { _position.value }
-        cast.nextSong = { _queue.value.getOrNull(_queueIndex.value + 1) }
+        cast.nextSong = { _nextSong.value }
         cast.phoneIsPlaying = { _nowPlaying.value.isPlaying }
         cast.phoneRepeatMode = { _repeatMode.value }
         // A track skipped on the speaker itself: follow it, or the phone clock drifts from
@@ -219,6 +227,7 @@ class PlaybackManager @Inject constructor(
         }
         _shuffleEnabled.value = c.shuffleModeEnabled
         _repeatMode.value = c.repeatMode.toAppRepeatMode()
+        refreshNextSong()
 
         val pending = pendingPlay
         if (pending != null) {
@@ -234,6 +243,12 @@ class PlaybackManager @Inject constructor(
         }
         syncNowPlaying()
         if (c.isPlaying) startPositionUpdates()
+    }
+
+    /** Mirrors the timeline's own next index, so shuffle order reaches the renderer. */
+    private fun refreshNextSong() {
+        val c = controller ?: return
+        _nextSong.value = _queue.value.getOrNull(c.nextMediaItemIndex)
     }
 
     private fun syncNowPlaying() {

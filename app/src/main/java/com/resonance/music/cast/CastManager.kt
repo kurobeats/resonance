@@ -10,7 +10,6 @@ import android.provider.Settings
 import android.util.Log
 import android.widget.Toast
 import androidx.media3.common.MediaItem
-import com.resonance.music.data.api.SubsonicApiHelper
 import com.resonance.music.data.api.models.SongItem
 import com.resonance.music.playback.MediaItems
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -47,7 +46,7 @@ import javax.inject.Singleton
 @Singleton
 class CastManager @Inject constructor(
     @ApplicationContext private val context: Context,
-    private val api: SubsonicApiHelper
+    private val gateway: MediaGateway
 ) {
     /** The track the device should be playing, enough to restore it after a drop. */
     private class Active(
@@ -61,6 +60,8 @@ class CastManager @Inject constructor(
     private val client = defaultCastClient()
     private val discovery = DlnaDiscovery(client)
     private val castDiscovery = CastDiscovery(context)
+    /** Remembered receiver certificates, so a device that changes is not trusted. */
+    private val trust = CastTrust(context.getSharedPreferences("cast_trust", Context.MODE_PRIVATE))
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sessionLock = Mutex()
 
@@ -154,11 +155,13 @@ class CastManager @Inject constructor(
         }
     }
 
-    private fun requestFor(device: CastDevice, item: MediaItem?): Active? {
-        val song = item?.let { runCatching { MediaItems.song(it) }.getOrNull() } ?: return null
-        val url = streamUrl(item) ?: return null
+    private fun requestFor(device: CastDevice, mediaItem: MediaItem?): Active? {
+        val song = mediaItem?.let { runCatching { MediaItems.song(it) }.getOrNull() } ?: return null
+        // The renderer is served by the phone, never handed the account's own auth params.
+        val id = song.id.takeIf { it.isNotBlank() } ?: mediaItem.mediaId
+        val url = gateway.streamUrl(id) ?: return null
         return Active(device, song, url, audioMime(song.contentType, song.suffix),
-            song.coverArt?.let { api.getCoverArtUrl(it, 600) })
+            song.coverArt?.let { gateway.artUrl(it, 600) })
     }
 
     /** How an attempt to start a device ended, so the right message reaches the user. */
@@ -174,7 +177,12 @@ class CastManager @Inject constructor(
 
     private suspend fun openCast(request: Active, positionMs: Long, playing: Boolean): OpenResult {
         val host = request.device.host ?: return OpenResult.UNREACHABLE
-        val session = CastSession(host, request.device.port)
+        val device = request.device
+        val session = CastSession(
+            host = host,
+            port = device.port,
+            certificateAllowed = { certificate -> trust.accept(device.id, certificate) }
+        )
         session.onDisconnected = { reason -> onDropped(session, request.device, reason) }
         session.onVolumeChanged = ::onDeviceVolume
         session.onTrackChanged = ::onDeviceTrack
@@ -233,8 +241,10 @@ class CastManager @Inject constructor(
         // next item, so it cannot advance on its own. The phone player loops it and
         // re-pushes when the track restarts.
         val repeatingOne = phoneRepeatMode?.invoke() == com.resonance.music.playback.RepeatMode.ONE
+        // The queue's actual next item, which in shuffle is not queue[index + 1].
         val next = if (repeatingOne) null else nextSong?.invoke()
-        val nextUrl = next?.let { runCatching { api.getStreamUrl(it.id) }.getOrNull() }
+        // Each queued track gets its own scoped URL; the phone keeps serving them.
+        val nextUrl = next?.let { gateway.streamUrl(it.id) }
         val key = "${request.url}|${nextUrl ?: ""}|$playing|$repeatingOne"
         if (key == lastPushKey && !force && session.isPlayingContent(request.url)) {
             // Same window and the device is still on it. Checking the device matters:
@@ -252,7 +262,7 @@ class CastManager @Inject constructor(
                 next = next?.takeIf { nextUrl != null && it.id != request.song.id },
                 nextUrl = nextUrl,
                 nextMime = next?.let { audioMime(it.contentType, it.suffix) },
-                nextArtUrl = next?.coverArt?.let { api.getCoverArtUrl(it, 600) },
+                nextArtUrl = next?.coverArt?.let { gateway.artUrl(it, 600) },
                 positionMs = positionMs,
                 playing = playing,
                 repeatMode = "REPEAT_OFF",
@@ -294,7 +304,9 @@ class CastManager @Inject constructor(
                         delay(if (attempt == 0) 500L else 3_000L)
                         val request = active ?: return@withLock
                         val resumeAt = phonePosition?.invoke() ?: 0L
-                        val result = open(request, resumeAt, playing = true)
+                        // Rebuild what the phone is doing now: a paused phone stays paused.
+                        val playing = phoneIsPlaying?.invoke() ?: false
+                        val result = open(request, resumeAt, playing)
                         if (result == OpenResult.OK) {
                             Log.i(TAG, "restored ${request.device.name} at ${resumeAt}ms")
                             return@withLock
@@ -349,7 +361,8 @@ class CastManager @Inject constructor(
 
     /** The speaker skipped on its own: pull the phone player to the same song. */
     private fun onDeviceTrack(contentId: String) {
-        val songId = runCatching { Uri.parse(contentId).getQueryParameter("id") }.getOrNull()
+        // Our own scoped URL identifies the song; anything else is not our stream.
+        val songId = gateway.songFor(contentId)
         if (songId == null) {
             // Something that is not our stream is playing: another app cast to this device.
             // Say so, because the phone keeps playing and could otherwise look broken.
@@ -421,6 +434,8 @@ class CastManager @Inject constructor(
         active = null
         _session.value = null
         healthJob?.cancel()
+        // Ends the session for good: outstanding media URLs stop working too.
+        gateway.endSession()
         scope.launch {
             sessionLock.withLock { closeRemote(stopRenderer) }
         }
@@ -452,10 +467,10 @@ class CastManager @Inject constructor(
         scope.launch { runCatching { if (isPlaying) remote.play() else remote.pause() } }
     }
 
-    fun onSeek(positionMs: Long) {
+    fun onSeek(positionMs: Long, playing: Boolean) {
         val remote = remote ?: return
         lastCommandAt = System.currentTimeMillis()
-        scope.launch { runCatching { remote.seek(positionMs) } }
+        scope.launch { runCatching { remote.seek(positionMs, playing) } }
     }
 
     /** Closes whatever is active. Must be called with [sessionLock] held. */
@@ -480,6 +495,8 @@ class CastManager @Inject constructor(
         _session.value = null
         remote = null
         healthJob?.cancel()
+        // Every URL handed to the device dies with the session.
+        gateway.endSession()
         if (current != null) scope.launch { runCatching { current.close() } }
     }
 
@@ -498,14 +515,7 @@ class CastManager @Inject constructor(
         message(message)
     }
 
-    /** Cast devices fetch over the network, so the URL is always the server's. */
     data class RemoteState(val state: String, val positionMs: Long)
-
-    private fun streamUrl(item: MediaItem): String? {
-        val song = runCatching { MediaItems.song(item) }.getOrNull() ?: return null
-        val id = song.id.takeIf { it.isNotBlank() } ?: item.mediaId
-        return runCatching { api.getStreamUrl(id) }.getOrNull()
-    }
 
     private companion object {
         const val TAG = "CastManager"

@@ -124,7 +124,12 @@ class PlaybackService : MediaLibraryService() {
         serviceScope.launch {
             var previous = auth.generation.value
             auth.generation.collect { generation ->
-                if (generation != previous) { player.stop(); player.clearMediaItems() }
+                if (generation != previous) {
+                    player.stop(); player.clearMediaItems()
+                    // The queue is gone, so the renderer must not keep playing the old
+                    // account's track or keep running the commands still in flight.
+                    cast.disconnect(stopRenderer = true)
+                }
                 previous = generation
             }
         }

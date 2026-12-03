@@ -14,9 +14,11 @@ import javax.net.ssl.X509TrustManager
  * The Cast control socket: TLS to the device's port 8009, length-prefixed [CastMessage]
  * frames, one reader thread, and a heartbeat so an idle session is not dropped.
  *
- * A Cast device presents a self-signed certificate for its own LAN address, so the
- * connection is encrypted but not certificate-verified — the same trade-off every Cast
- * client makes, and only ever to an address discovery found on the local network.
+ * A Cast device presents a self-signed certificate for its own LAN address, so there is
+ * no CA to verify against: [certificateAllowed] decides whether this is the receiver that
+ * was pinned for this device (production) or accepts a test certificate. The handshake
+ * itself is bounded by [handshakeMs], because a peer that accepts TCP and then says
+ * nothing must not hold a cast attempt open.
  *
  * Every failure path ends in [close] plus one [onClosed] call, which is what lets
  * [CastSession] tell a dropped device apart from a command that was simply refused.
@@ -28,7 +30,10 @@ internal class CastChannel(
     private val heartbeatMs: Long = HEARTBEAT_MS,
     private val silenceMs: Long = SILENCE_MS,
     /** Tests drive a plain socket; every real device requires TLS. */
-    private val tls: Boolean = true
+    private val tls: Boolean = true,
+    /** Asked about the receiver's certificate. Null refuses every TLS peer. */
+    private val certificateAllowed: ((X509Certificate) -> Boolean)? = null,
+    private val handshakeMs: Int = HANDSHAKE_MS
 ) {
 
     private var socket: java.net.Socket? = null
@@ -49,19 +54,37 @@ internal class CastChannel(
     @Volatile private var plain: java.net.Socket? = null
 
     fun connect(timeoutMs: Int = 5000): Boolean {
-        val connected: java.net.Socket
-        if (tls) {
-            val context = SSLContext.getInstance("TLS").apply {
-                init(null, arrayOf(TRUST_ALL), java.security.SecureRandom())
+        val connected: java.net.Socket = runCatching {
+            if (tls) {
+                val manager = object : X509TrustManager {
+                    override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+                    override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                        val certificate = chain?.firstOrNull()
+                            ?: throw java.security.cert.CertificateException("no receiver certificate")
+                        if (certificateAllowed?.invoke(certificate) != true) {
+                            throw java.security.cert.CertificateException("untrusted receiver certificate")
+                        }
+                    }
+                    override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+                }
+                val context = SSLContext.getInstance("TLS").apply {
+                    init(null, arrayOf(manager), java.security.SecureRandom())
+                }
+                val ssl = context.socketFactory.createSocket() as SSLSocket
+                ssl.connect(InetSocketAddress(host, port), timeoutMs)
+                ssl.soTimeout = handshakeMs
+                try {
+                    ssl.startHandshake()
+                } finally {
+                    ssl.soTimeout = 0
+                }
+                ssl
+            } else {
+                java.net.Socket().also { socket -> socket.connect(InetSocketAddress(host, port), timeoutMs) }
             }
-            val ssl = context.socketFactory.createSocket() as SSLSocket
-            ssl.connect(InetSocketAddress(host, port), timeoutMs)
-            ssl.soTimeout = 0
-            ssl.startHandshake()
-            connected = ssl
-        } else {
-            connected = java.net.Socket()
-            connected.connect(InetSocketAddress(host, port), timeoutMs)
+        }.getOrElse { failure ->
+            Log.w(TAG, "connect failed: ${failure.javaClass.simpleName}: ${failure.message}")
+            return false
         }
         socket = connected
         output = connected.outputStream
@@ -167,11 +190,6 @@ internal class CastChannel(
         /** Two missed heartbeats is a dead device, not a busy one. */
         const val SILENCE_MS = 20_000L
         const val NS_HEARTBEAT = "urn:x-cast:com.google.cast.tp.heartbeat"
-
-        val TRUST_ALL = object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-        }
+        const val HANDSHAKE_MS = 5_000
     }
 }

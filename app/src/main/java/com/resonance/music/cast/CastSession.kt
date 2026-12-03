@@ -2,10 +2,14 @@ package com.resonance.music.cast
 
 import android.util.Log
 import com.resonance.music.data.api.models.SongItem
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.security.cert.X509Certificate
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -28,7 +32,10 @@ internal class CastSession(
     private val silenceMs: Long = 20_000L,
     private val openTimeoutMs: Long = 8_000L,
     private val loadTimeoutMs: Long = LOAD_TIMEOUT_MS,
-    private val tls: Boolean = true
+    private val tls: Boolean = true,
+    /** Whether this is still the receiver pinned for this device. */
+    certificateAllowed: ((X509Certificate) -> Boolean)? = null,
+    handshakeMs: Int = 5_000
 ) : RemoteTransport {
 
     private enum class Phase { IDLE, CONNECTING, READY, CLOSED }
@@ -42,9 +49,16 @@ internal class CastSession(
         val playing: Boolean
     )
 
-    private val channel = CastChannel(host, port, heartbeatMs, silenceMs, tls)
+    private val channel = CastChannel(
+        host, port, heartbeatMs, silenceMs, tls, certificateAllowed, handshakeMs
+    )
     private val nextRequest = AtomicInteger(1)
     private val generation = AtomicLong(0)
+    /** Requests waiting for the device to answer the id we sent with them. */
+    private val acks = ConcurrentHashMap<Int, CompletableDeferred<Boolean>>()
+    /** What the user asked for while the receiver was still connecting. */
+    @Volatile private var desiredPlaying: Boolean? = null
+    @Volatile private var desiredSeekMs: Long? = null
 
     @Volatile private var phase = Phase.IDLE
     @Volatile private var snapshot: MediaSnapshot? = null
@@ -111,6 +125,7 @@ internal class CastSession(
         channel.send(NS_MEDIA, id, CastPayloads.statusRequest(nextId()))
         phase = Phase.READY
         pending?.also { pending = null; load(it, force = false) }
+        replayIntent()
         true
     }
 
@@ -177,14 +192,13 @@ internal class CastSession(
                 lastQueuedUrl = null
                 expectedUrl = request.url
                 Log.d(TAG, "jumping device to queued ${request.song.title}")
-                return@withContext channel.send(NS_MEDIA, id,
-                    CastPayloads.jumpToNext(nextId(), queuedSession))
+                return@withContext sendTracked(NS_MEDIA, id,
+                    CastPayloads.jumpToNext(nextId(), queuedSession), ACK_TIMEOUT_MS)
             }
         }
         lastLoadFailed = false
         lastQueuedUrl = null
         expectedUrl = request.url
-        val before = generation.get()
         val items = mutableListOf(CastPayloads.media(
             request.url, request.mime, request.song.title,
             request.song.artist, request.song.album, request.artUrl
@@ -193,14 +207,14 @@ internal class CastSession(
             items.add(CastPayloads.media(it.url, it.mime, it.song.title,
                 it.song.artist, it.song.album, it.artUrl))
         }
-        val sent = channel.send(NS_MEDIA, id, CastPayloads.queueLoad(
+        val sent = sendTracked(NS_MEDIA, id, CastPayloads.queueLoad(
             requestId = nextId(),
             items = items,
             startIndex = 0,
             positionMs = request.positionMs,
             playing = request.playing,
             repeatMode = repeatMode
-        ))
+        ), ACK_TIMEOUT_MS)
         if (!sent) return@withContext false
         lastQueuedUrl = next?.url
         Log.d(TAG, "QUEUE_LOAD ${request.song.title} ${request.mime} " +
@@ -209,7 +223,7 @@ internal class CastSession(
 
         // A refused stream comes back as a media status with a failure reason, not an error.
         var waited = 0L
-        while (waited < loadTimeoutMs) {
+        while (waited < loadTimeoutMs && phase == Phase.READY) {
             if (lastLoadFailed) {
                 Log.w(TAG, "device refused ${request.song.title}")
                 return@withContext false
@@ -224,15 +238,37 @@ internal class CastSession(
         false
     }
 
-    override suspend fun play() = command("PLAY", "PLAYING")
-    override suspend fun pause() = command("PAUSE", "PAUSED")
+    override suspend fun play() = command("PLAY", "PLAYING", wantsPlaying = true)
+    override suspend fun pause() = command("PAUSE", "PAUSED", wantsPlaying = false)
 
-    override suspend fun stop() = command("STOP", null)
+    override suspend fun stop() = command("STOP", null, wantsPlaying = false)
 
-    override suspend fun seek(positionMs: Long) = withContext(Dispatchers.IO) {
+    /** [playing] is the phone player's intent: a seek must not start a paused receiver. */
+    override suspend fun seek(positionMs: Long, playing: Boolean) = withContext(Dispatchers.IO) {
+        if (phase != Phase.READY) return@withContext remember(playing, positionMs)
         val id = transportId ?: return@withContext
         val session = snapshot?.mediaSessionId ?: return@withContext
-        channel.send(NS_MEDIA, id, CastPayloads.seek(nextId(), session, positionMs))
+        sendTracked(NS_MEDIA, id,
+            CastPayloads.seek(nextId(), session, positionMs, playing), COMMAND_TIMEOUT_MS)
+    }
+
+    /** A receiver that is still connecting keeps the intent instead of dropping it. */
+    private fun remember(playing: Boolean?, seekMs: Long? = null) {
+        if (phase != Phase.CONNECTING) return
+        if (playing != null) desiredPlaying = playing
+        if (seekMs != null) desiredSeekMs = seekMs
+    }
+
+    /** Applies what the user asked for while the receiver was waking up. */
+    private suspend fun replayIntent() {
+        val playing = desiredPlaying
+        val seek = desiredSeekMs
+        desiredPlaying = null
+        desiredSeekMs = null
+        seek?.let { seek(it, playing ?: true) }
+        if (playing != null) {
+            if (playing) play() else pause()
+        }
     }
 
     override suspend fun state(): String? {
@@ -258,7 +294,13 @@ internal class CastSession(
 
     override fun close() {
         phase = Phase.CLOSED
+        // Nothing queued may survive the session, including under an account change.
         pending = null
+        pendingNext = null
+        desiredPlaying = null
+        desiredSeekMs = null
+        acks.values.forEach { it.complete(false) }
+        acks.clear()
         channel.close("closed by app")
     }
 
@@ -267,12 +309,31 @@ internal class CastSession(
         if (phase != Phase.READY) return@withContext
         if (System.currentTimeMillis() - lastPushAt < FRESH_MS) return@withContext
         val id = transportId ?: return@withContext
-        val before = generation.get()
-        channel.send(NS_MEDIA, id, CastPayloads.statusRequest(nextId()))
-        var waited = 0L
-        while (generation.get() == before && waited < REFRESH_TIMEOUT_MS && phase == Phase.READY) {
-            delay(50)
-            waited += 50
+        sendTracked(NS_MEDIA, id, CastPayloads.statusRequest(nextId()), REFRESH_TIMEOUT_MS * 3)
+    }
+
+    /**
+     * Sends a frame and waits for the device to answer that request id. Correlation is what
+     * makes an acknowledgement mean something: an unrelated status arriving just after a
+     * command must not be taken for the answer to it.
+     */
+    private suspend fun sendTracked(
+        namespace: String,
+        destination: String,
+        payload: JSONObject,
+        timeoutMs: Long
+    ): Boolean {
+        val requestId = payload.optInt("requestId", 0)
+        if (requestId <= 0) return channel.send(namespace, destination, payload)
+        val ack = CompletableDeferred<Boolean>()
+        acks[requestId] = ack
+        return try {
+            if (!channel.send(namespace, destination, payload)) return false
+            withTimeoutOrNull(timeoutMs) { ack.await() } ?: false.also {
+                Log.w(TAG, "no answer to request $requestId after ${timeoutMs}ms")
+            }
+        } finally {
+            acks.remove(requestId)
         }
     }
 
@@ -281,13 +342,18 @@ internal class CastSession(
      * A command the device accepted but ignored would otherwise leave the phone playing
      * silently, because the phone player is the clock while casting.
      */
-    private suspend fun command(type: String, expected: String?) = withContext(Dispatchers.IO) {
-        if (phase != Phase.READY) return@withContext
+    private suspend fun command(type: String, expected: String?, wantsPlaying: Boolean? = null) = withContext(Dispatchers.IO) {
+        if (phase != Phase.READY) return@withContext remember(wantsPlaying)
         val id = transportId ?: return@withContext
         val session = snapshot?.mediaSessionId ?: return@withContext
         repeat(COMMAND_ATTEMPTS) { attempt ->
-            if (!channel.send(NS_MEDIA, id, CastPayloads.sessionCommand(nextId(), type, session))) {
-                return@withContext
+            // A closed session invalidates the command rather than re-sending it later.
+            if (phase != Phase.READY) return@withContext
+            val acknowledged = sendTracked(NS_MEDIA, id,
+                CastPayloads.sessionCommand(nextId(), type, session), COMMAND_TIMEOUT_MS)
+            if (!acknowledged) {
+                Log.w(TAG, "$type was not acknowledged (attempt ${attempt + 1})")
+                return@repeat
             }
             if (expected == null) return@withContext
             var waited = 0L
@@ -311,6 +377,9 @@ internal class CastSession(
 
     private fun onMessage(namespace: String, payload: JSONObject) {
         lastPushAt = System.currentTimeMillis()
+        // Any frame that quotes the id of a request is that request's acknowledgement.
+        val answered = payload.optInt("requestId", 0)
+        if (answered > 0) acks.remove(answered)?.complete(true)
         when (namespace) {
             NS_RECEIVER -> {
                 val running = CastPayloads.parseTransportId(payload, APP_ID)
@@ -327,7 +396,10 @@ internal class CastSession(
                 }
             }
             NS_MEDIA -> {
-                val status = CastPayloads.parseMediaStatus(payload) ?: return
+                val delta = CastPayloads.parseMediaStatus(payload) ?: return
+                // A status only carries what changed: an untouched contentId or player
+                // state is simply absent, so it is merged with what we already know.
+                val status = (snapshot ?: CastPayloads.EMPTY_SNAPSHOT).mergedWith(delta)
                 if (status.idleReason == "CANCELLED" && phase == Phase.READY && !stoppedRemotely) {
                     stoppedRemotely = true
                     onStoppedRemotely?.invoke()
@@ -372,6 +444,8 @@ internal class CastSession(
         const val STOP_SETTLE_MS = 300L
         const val REFRESH_TIMEOUT_MS = 500L
         const val COMMAND_TIMEOUT_MS = 1_200L
+        /** A load or queue jump is acknowledged before the device starts buffering. */
+        const val ACK_TIMEOUT_MS = 3_000L
         const val COMMAND_ATTEMPTS = 2
         /** Trust a pushed status this long before asking the device again. */
         const val FRESH_MS = 1_500L

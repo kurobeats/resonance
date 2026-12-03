@@ -11,6 +11,32 @@ internal data class MediaSnapshot(
     val contentId: String?,
     val currentTimeMs: Long,
     val durationMs: Long
+) {
+    /**
+     * A Cast media status is a delta: fields that did not change are left out, so they
+     * keep their last value instead of being wiped to null.
+     */
+    fun mergedWith(delta: MediaStatusDelta): MediaSnapshot = MediaSnapshot(
+        playerState = delta.playerState ?: playerState,
+        // A fresh status carries the idle reason when there is one, so do not keep a stale
+        // one (a finished track would otherwise read as stopped for the rest of the session).
+        idleReason = if (delta.playerState != null) delta.idleReason else idleReason,
+        mediaSessionId = delta.mediaSessionId ?: mediaSessionId,
+        contentId = if (delta.hasMedia) delta.contentId else contentId,
+        currentTimeMs = delta.currentTimeMs ?: currentTimeMs,
+        durationMs = delta.durationMs ?: durationMs
+    )
+}
+
+/** The fields one `MEDIA_STATUS` entry actually carried. */
+internal data class MediaStatusDelta(
+    val playerState: String? = null,
+    val idleReason: String? = null,
+    val mediaSessionId: Long? = null,
+    val contentId: String? = null,
+    val currentTimeMs: Long? = null,
+    val durationMs: Long? = null,
+    val hasMedia: Boolean = false
 )
 
 /**
@@ -137,12 +163,13 @@ internal object CastPayloads {
         .put("requestId", requestId)
         .put("mediaSessionId", mediaSessionId)
 
-    fun seek(requestId: Int, mediaSessionId: Long, positionMs: Long) = JSONObject()
+    /** [playing] keeps the receiver's pause: a seek on a paused device must not start it. */
+    fun seek(requestId: Int, mediaSessionId: Long, positionMs: Long, playing: Boolean = true) = JSONObject()
         .put("type", "SEEK")
         .put("requestId", requestId)
         .put("mediaSessionId", mediaSessionId)
         .put("currentTime", positionMs / 1000.0)
-        .put("resumeState", "PLAYBACK_START")
+        .put("resumeState", if (playing) "PLAYBACK_START" else "PLAYBACK_PAUSE")
 
     fun setVolume(requestId: Int, percent: Int) = JSONObject()
         .put("type", "SET_VOLUME")
@@ -153,19 +180,23 @@ internal object CastPayloads {
         .put("type", "GET_STATUS")
         .put("requestId", requestId)
 
+    /** Nothing known about the device yet; the first status fills it in. */
+    val EMPTY_SNAPSHOT = MediaSnapshot(null, null, null, null, 0L, 0L)
+
     /** Reads the first entry of a MEDIA_STATUS payload, or null when it carries none. */
-    fun parseMediaStatus(payload: JSONObject): MediaSnapshot? {
+    fun parseMediaStatus(payload: JSONObject): MediaStatusDelta? {
         val status = payload.optJSONArray("status")?.optJSONObject(0) ?: return null
-        val seconds = status.optDouble("currentTime", 0.0)
-        val duration = status.optJSONObject("media")?.optDouble("duration", 0.0) ?: 0.0
-        return MediaSnapshot(
+        val media = status.optJSONObject("media")
+        return MediaStatusDelta(
             playerState = status.optString("playerState").takeIf { it.isNotEmpty() },
             idleReason = status.optString("idleReason").takeIf { it.isNotEmpty() },
             mediaSessionId = status.optLong("mediaSessionId", 0L).takeIf { it > 0L },
-            contentId = status.optJSONObject("media")?.optString("contentId")
-                ?.takeIf { it.isNotEmpty() },
-            currentTimeMs = (seconds * 1000).toLong(),
-            durationMs = (duration * 1000).toLong()
+            contentId = media?.optString("contentId")?.takeIf { it.isNotEmpty() },
+            currentTimeMs = status.optDouble("currentTime", -1.0).takeIf { it >= 0.0 }
+                ?.let { (it * 1000).toLong() },
+            durationMs = media?.optDouble("duration", -1.0)?.takeIf { it >= 0.0 }
+                ?.let { (it * 1000).toLong() },
+            hasMedia = media != null
         )
     }
 
