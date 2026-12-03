@@ -2,6 +2,14 @@
 
 All notable changes to Resonance will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- Let the system media card and Bluetooth controls drive the session again: platform media clients were being rejected by the controller allow-list. Those exceptions are now backed by the platform signature, so a package name alone cannot claim them.
+- Cap the provider-side artwork cache correctly: expired covers are deleted and no longer counted against the size limit, and the cap is enforced after each new cover instead of only once at startup.
+- Serve failed artwork lookups from a short negative cache instead of blocking a binder thread on a dead server again, and shorten the fetch timeout.
+
 ## [0.8.3] - 2026-11-09
 
 ### Fixed

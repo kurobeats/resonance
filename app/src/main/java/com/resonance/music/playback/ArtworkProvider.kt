@@ -34,24 +34,29 @@ class ArtworkStore @Inject constructor(
     private val offline: OfflineLibrary,
     private val api: SubsonicApiHelper
 ) {
+    /** One thread for pruning, so a fetch never waits for a directory walk. */
+    private val pruneThread = java.util.concurrent.Executors.newSingleThreadExecutor { work ->
+        Thread(work, "artwork-prune").apply { isDaemon = true }
+    }
+
     init {
         // The provider-side copy in cacheDir is not Coil's capped disk cache; cap it
         // ourselves so old covers cannot grow the cache directory indefinitely.
-        Thread({ prune() }, "artwork-prune").apply { isDaemon = true }.start()
+        pruneThread.execute { prune() }
     }
 
     /** Keys that failed to fetch recently: served a not-found at once instead of
      *  blocking a binder thread on a dead server again. */
     private val misses = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
+    /** Runs on startup and after every new cover, so the cap holds during continued use. */
     private fun prune() {
-        val files = File(context.cacheDir, "media_artwork").listFiles()?.filter { it.isFile } ?: return
-        val cutoff = System.currentTimeMillis() - PRUNE_AGE_MS
-        val mutable = files.filter { it.length() > 0L && it.lastModified() >= cutoff }.toMutableList()
-        var total = mutable.sumOf { it.length() }
-        if (total > PRUNE_MAX_BYTES) mutable.sortedBy { it.lastModified() }.forEach {
-            if (total <= PRUNE_MAX_BYTES) return@forEach
-            total -= it.length(); it.delete()
+        runCatching {
+            pruneArtwork(
+                directory = File(context.cacheDir, "media_artwork"),
+                maxAgeMs = PRUNE_AGE_MS,
+                maxBytes = PRUNE_MAX_BYTES
+            )
         }
     }
 
@@ -100,6 +105,7 @@ class ArtworkStore @Inject constructor(
             try {
                 temporary.outputStream().use { fetched.drawable.toBitmap().compress(Bitmap.CompressFormat.JPEG, 90, it) }
                 if (!temporary.renameTo(file) && !file.isFile) throw FileNotFoundException("Could not cache artwork")
+                pruneThread.execute { prune() }
             } finally { temporary.delete() }
         }
         if (account != offline.account()) throw FileNotFoundException("Account changed")
